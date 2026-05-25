@@ -1,0 +1,1577 @@
+"""
+citation_engine.py — AiGeoPacific
+All scoring logic, data models, chart builders, and PDF generation.
+Completely decoupled from Streamlit UI. Import this from the page file.
+
+GEO-16 inspired framework — 16 metrics, multi-topic aware.
+"""
+
+from __future__ import annotations
+import re, io, datetime
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  DATA MODELS
+# ─────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class AuditConfig:
+    urls:               list
+    primary_topic:      str
+    secondary_topics:   list  = field(default_factory=list)
+    content_type:       str   = "blog"
+    target_audience:    str   = ""
+    client_name:        str   = ""
+    preparer:           str   = ""
+    brand_name:         str   = "AiGeoPacific"
+    package:            str   = "Standard"
+    inc_recs:           bool  = True
+    inc_table:          bool  = True
+    inc_appendix:       bool  = True
+    report_notes_md:    str   = ""
+
+
+@dataclass
+class MetricScores:
+    citation_density:   int = 0
+    link_ratio:         int = 0
+    source_diversity:   int = 0
+    authority:          int = 0
+    topical_relevance:  int = 0
+    unsupported_claims: int = 0
+    placement:          int = 0
+    geo_readiness:      int = 0
+    structure:          int = 0
+    freshness:          int = 0
+    schema_signals:     int = 0
+    bluf_score:         int = 0
+    earned_media:       int = 0
+    content_depth:      int = 0
+    readability:        int = 0
+    meta_freshness:     int = 0
+
+    @property
+    def as_dict(self):
+        return self.__dict__.copy()
+
+    @property
+    def cqs(self) -> int:
+        W = {
+            "citation_density": 0.09, "link_ratio": 0.04, "source_diversity": 0.07,
+            "authority": 0.13, "topical_relevance": 0.12, "unsupported_claims": 0.09,
+            "placement": 0.06, "geo_readiness": 0.09, "structure": 0.06,
+            "freshness": 0.04, "schema_signals": 0.06, "bluf_score": 0.07,
+            "earned_media": 0.05, "content_depth": 0.07, "readability": 0.04,
+            "meta_freshness": 0.02,
+        }
+        return int(sum(W[k] * getattr(self, k) for k in W))
+
+
+@dataclass
+class PageResult:
+    url:              str
+    title:            str
+    text:             str
+    word_count:       int
+    scores:           MetricScores
+    recommendations:  list
+    link_ratio_label: str
+    ext_domains:      list
+    n_ext:            int
+    n_int:            int
+    n_cite_patterns:  int
+    unsupported_count: int
+    fetch_error:      bool = False
+    topic_hits:       dict = field(default_factory=dict)
+
+    @property
+    def cqs(self): return self.scores.cqs
+    @property
+    def tier(self): return "strong" if self.cqs>=70 else ("moderate" if self.cqs>=45 else "weak")
+    @property
+    def tier_emoji(self): return "🟢" if self.cqs>=70 else ("🟡" if self.cqs>=45 else "🔴")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  AUTHORITY LOOKUP
+# ─────────────────────────────────────────────────────────────────────────────
+
+AUTHORITY_DOMAINS = {
+    "who.int":92,"nih.gov":92,"cdc.gov":90,"europa.eu":88,
+    "nature.com":90,"sciencedirect.com":87,"pubmed.ncbi.nlm.nih.gov":90,
+    "reuters.com":84,"apnews.com":84,"bbc.com":82,"nytimes.com":82,
+    "theguardian.com":80,"wsj.com":82,"bloomberg.com":82,"forbes.com":72,
+    "harvard.edu":94,"mit.edu":94,"stanford.edu":94,"wikipedia.org":68,
+    "moz.com":76,"searchengineland.com":75,"semrush.com":76,"ahrefs.com":78,
+    "searchenginejournal.com":74,"backlinko.com":76,"hubspot.com":74,
+    "reddit.com":70,"quora.com":65,"medium.com":62,
+    "github.com":80,"stackoverflow.com":78,
+}
+EARNED_MEDIA_DOMAINS = {"reddit.com","quora.com","wikipedia.org","medium.com",
+                         "producthunt.com","news.ycombinator.com"}
+
+def _da(domain: str) -> int:
+    domain = domain.lower().lstrip("www.")
+    for k, v in AUTHORITY_DOMAINS.items():
+        if k in domain: return v
+    if domain.split(".")[-1] in ("gov","edu","mil","int"): return 92
+    return 42
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  FETCHER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def fetch_page(url: str):
+    hdrs = {"User-Agent":"Mozilla/5.0 (compatible; AiGeoPacific-Audit/3.0)","Accept-Language":"en-US,en;q=0.9"}
+    try:
+        r = requests.get(url.strip(), headers=hdrs, timeout=14)
+        r.raise_for_status()
+        raw = r.text
+        soup = BeautifulSoup(raw, "html.parser")
+        title = (soup.title.string or url).strip()[:120]
+        links = [a.get("href","") for a in soup.find_all("a", href=True)]
+        for t in soup(["script","style","nav","footer","header","aside","iframe"]):
+            t.decompose()
+        text = " ".join(soup.get_text(separator=" ").split())
+        return title, text[:12000], links, raw
+    except Exception as e:
+        return url, f"FETCH_ERROR:{e}", [], ""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SCORING ENGINE
+# ─────────────────────────────────────────────────────────────────────────────
+
+def score_page(url, title, text, links, raw_html, config: AuditConfig) -> PageResult:
+    words     = re.findall(r'\b\w+\b', text.lower())
+    wc        = max(len(words), 1)
+    sents     = re.split(r'(?<=[.!?])\s+', text.strip())
+    n_sents   = max(len(sents), 1)
+    parsed    = urlparse(url.rstrip("/"))
+    own_host  = parsed.netloc.lower()
+    year_now  = datetime.datetime.now().year
+
+    primary_w  = set(config.primary_topic.lower().split())
+    all_topic_w = primary_w.copy()
+    for t in config.secondary_topics:
+        all_topic_w.update(t.lower().split())
+
+    all_topics = [config.primary_topic] + config.secondary_topics
+    topic_hits = {}
+    for t in all_topics:
+        tw = set(t.lower().split())
+        topic_hits[t] = sum(1 for w in words if w in tw)
+
+    ext_links = [l for l in links if l.startswith("http") and own_host not in l]
+    int_links = [l for l in links if not l.startswith("http") or own_host in l]
+    n_ext, n_int = len(ext_links), len(int_links)
+    ext_domains = set()
+    for l in ext_links:
+        try: ext_domains.add(urlparse(l).netloc.lower().lstrip("www."))
+        except: pass
+
+    # 1 Citation Density
+    cp = re.findall(
+        r'(according to|cited by|source:|references?|as noted in|study found|'
+        r'research shows|\[\d+\]|\(\d{4}\)|doi:|et al\.|data from|report by|survey)',
+        text.lower())
+    cit_dens = min(int(((len(cp)+n_ext)/wc)*1000*11), 100)
+
+    # 2 Link Ratio
+    ext_r = n_ext / max(n_ext+n_int,1)
+    if 0.3<=ext_r<=0.6: lr=88
+    elif 0.15<=ext_r<0.3: lr=62
+    elif 0.6<ext_r<=0.8: lr=60
+    else: lr=32
+    lrl = f"{n_ext} ext / {n_int} int"
+
+    # 3 Source Diversity
+    src_div = min(len(ext_domains)*13, 100)
+
+    # 4 Authority
+    auth = int(sum(_da(d) for d in ext_domains)/len(ext_domains)) if ext_domains else min(sum(8 for kw in ["research","study","journal","university","government","data","institute"] if kw in text.lower()), 48)
+
+    # 5 Topical Relevance — MULTI-TOPIC
+    top_score = 0
+    window = 80
+    for m in re.finditer(r'(according to|source:|research shows|cited|et al\.|\[\d+\]|\(\d{4}\)|data from)', text.lower()):
+        s,e = max(0,m.start()-window), min(len(text),m.end()+window)
+        top_score += sum(1 for w in all_topic_w if w in text[s:e].lower()) * 12
+    top_score = min(top_score,100) if all_topic_w else 50
+    type_sig = {"faq":r'\b(faq|q:|a:)\b',"product":r'\b(price|buy|feature)\b',
+                "news":r'\b(breaking|announced|published)\b',"blog":r'\b(introduction|conclusion)\b',
+                "landing":r'\b(sign up|free trial)\b'}
+    if config.content_type in type_sig and re.search(type_sig[config.content_type], text.lower()):
+        top_score = min(top_score+12, 100)
+
+    # 6 Unsupported Claims
+    cr = re.compile(r'\b(always|never|proven|definitely|certainly|all|every|most|best|worst|guarantee|undeniable|clearly|obviously|leading|unique|revolutionary|unprecedented|groundbreaking)\b',re.I)
+    cs = [s for s in sents if cr.search(s)]
+    backed = sum(1 for x in cs if re.search(r'(source|study|according|data|research|\[\d+\]|\(\d{4}\)|report)',x,re.I))
+    unsup_count = max(len(cs)-backed, 0)
+    unsup_score = max(0, 100-unsup_count*11)
+
+    # 7 Placement
+    pl = 35
+    cite_re = r'(according to|research shows|cited|source:|data from|\[\d+\])'
+    if re.search(cite_re, text[:int(len(text)*.25)].lower()): pl+=28
+    if re.search(cite_re, text[int(len(text)*.25):int(len(text)*.75)].lower()): pl+=22
+    if re.search(cite_re, text[int(len(text)*.75):].lower()): pl+=15
+    pl = min(pl,100)
+
+    # 8 GEO Readiness
+    geo=0
+    tl=text.lower()
+    if re.search(r'\b(is|are|means|defined as|refers to|essentially)\b',tl): geo+=16
+    if re.search(r'\b(best|top|key|primary|main|core)\b',tl): geo+=10
+    if re.search(r'(what is|how does|why does|when should|which is)',tl): geo+=18
+    if re.search(r'\b(faq|question|answer|q:|a:|how to)\b',tl): geo+=20
+    if 300<wc<4000: geo+=16
+    if re.search(r'(step \d|first,|second,|finally,|in conclusion|to summarize)',tl): geo+=10
+    if re.search(r'\b\d+%|\b\d+ (percent|times)\b',tl): geo+=10
+    geo_sc = min(geo,100)
+
+    # 9 Structure
+    st=0
+    if re.search(r'\b(introduction|overview|summary|conclusion|key takeaway|tl;dr)\b',tl): st+=18
+    if wc>600: st+=16
+    if wc>1200: st+=12
+    if wc>2000: st+=8
+    if re.search(r'\b\d+\b',text): st+=8
+    if re.search(r'(how to|step \d)',tl): st+=18
+    if n_sents>12: st+=10
+    if '<h' in raw_html.lower()[:800]: st+=10
+    struct_sc = min(st,100)
+
+    # 10 Freshness
+    if str(year_now) in text: fresh=88
+    elif str(year_now-1) in text: fresh=70
+    elif str(year_now-2) in text: fresh=50
+    else: fresh=28
+
+    # 11 Schema
+    rl=raw_html.lower()
+    sch=0
+    if 'application/ld+json' in rl: sch+=35
+    if '"@type"' in rl: sch+=20
+    if 'faqpage' in rl or 'howto' in rl: sch+=20
+    if 'og:title' in rl or 'og:description' in rl: sch+=12
+    if 'article:published_time' in rl: sch+=8
+    if 'breadcrumb' in rl: sch+=5
+    schema_sc = min(sch,100)
+
+    # 12 BLUF
+    f100 = " ".join(words[:100])
+    bluf=0
+    bluf += min(sum(1 for w in all_topic_w if w in f100)*10,50)
+    if re.search(r'(is|are|means|defined as|refers to)',f100): bluf+=25
+    if re.search(r'\b(key|main|primary|most important)\b',f100): bluf+=15
+    if wc>100: bluf+=10
+    bluf_sc = min(bluf,100)
+
+    # 13 Earned Media
+    em=0
+    for d in ext_domains:
+        if any(x in d for x in EARNED_MEDIA_DOMAINS): em+=18
+    if re.search(r'\b(reddit|quora|wikipedia|hackernews|press release|featured in|as seen in|mentioned by|award|recognized|reviewed by|media coverage)\b',tl): em+=20
+    em_sc = min(em,100)
+
+    # 14 Content Depth
+    if config.secondary_topics:
+        covered = sum(1 for t in config.secondary_topics if topic_hits.get(t,0)>=2)
+        dep = int(covered/len(config.secondary_topics)*80)+(20 if wc>1500 else 0)
+    else:
+        dep = min(topic_hits.get(config.primary_topic,0)*5+(20 if wc>1200 else 0),100)
+    dep_sc = min(dep,100)
+
+    # 15 Readability
+    aws = wc/n_sents
+    acw = sum(len(w) for w in words)/wc
+    fe  = max(0,min(100, 206.835-(1.015*aws)-(84.6*acw/5)))
+    if 55<=fe<=80: read_sc=88
+    elif 40<=fe<55: read_sc=65
+    elif fe>=80: read_sc=70
+    else: read_sc=40
+
+    # 16 Meta Freshness
+    mf=0
+    if 'published' in rl or 'date' in rl: mf+=30
+    if str(year_now) in raw_html[:3000]: mf+=40
+    if 'last updated' in tl: mf+=20
+    if 'updated' in rl[:2000]: mf+=10
+    meta_sc = min(mf,100)
+
+    ms = MetricScores(
+        citation_density=cit_dens, link_ratio=lr, source_diversity=src_div,
+        authority=auth, topical_relevance=top_score, unsupported_claims=unsup_score,
+        placement=pl, geo_readiness=geo_sc, structure=struct_sc, freshness=fresh,
+        schema_signals=schema_sc, bluf_score=bluf_sc, earned_media=em_sc,
+        content_depth=dep_sc, readability=read_sc, meta_freshness=meta_sc,
+    )
+
+    recs = []
+    all_t_str = ", ".join([config.primary_topic]+config.secondary_topics[:3])
+    if cit_dens < 40: recs.append("Add inline citations — reference studies, data, or expert quotes. Aim for ≥8 citations per 1,000 words.")
+    if lr < 55: recs.append(f"Rebalance links: {lrl}. Ideal is 30–60% external to signal open research.")
+    if src_div < 45: recs.append("Diversify citation sources — link to more distinct domains instead of repeating the same site.")
+    if auth < 50: recs.append("Upgrade cited sources to .gov, .edu, or top-tier publications to boost trust signals.")
+    if top_score < 45: recs.append(f"Citations not near topic-relevant text ({all_t_str}). Embed references within on-topic sentences.")
+    if unsup_score < 60: recs.append(f"{unsup_count} bold claim(s) without evidence. Every strong assertion needs a supporting citation.")
+    if pl < 55: recs.append("Distribute citations across intro, body, and conclusion — not just one section.")
+    if geo_sc < 50: recs.append("Improve GEO readiness — add direct-answer passages, FAQ sections, and definitional statements for AI extraction.")
+    if schema_sc < 40: recs.append("No structured data detected. Add JSON-LD schema (FAQ, Article, HowTo) for machine-readable content.")
+    if bluf_sc < 45: recs.append("Core answer missing from first 100 words (BLUF). Move the primary response to the opening paragraph.")
+    if em_sc < 30: recs.append("No earned media signals detected. Pursue mentions on Reddit, Quora, Wikipedia, or third-party publications.")
+    if dep_sc < 50 and config.secondary_topics:
+        missing = [t for t in config.secondary_topics if topic_hits.get(t,0)<2]
+        if missing: recs.append(f"Thin coverage of secondary topics: {', '.join(missing[:3])}. These are part of the defined content scope.")
+    if fresh < 55: recs.append(f"Content appears dated. Update with {year_now} references, recent data, or a 'Last Updated' timestamp.")
+    if read_sc < 60: recs.append("Content may be too complex. Aim for Flesch Reading Ease 60–75 — shorter sentences, simpler vocabulary.")
+    if not recs: recs.append("✓ Page performs well across all 16 citation metrics. Minor freshness and earned media updates recommended.")
+
+    return PageResult(
+        url=url, title=title, text=text, word_count=wc,
+        scores=ms, recommendations=recs, link_ratio_label=lrl,
+        ext_domains=list(ext_domains)[:10], n_ext=n_ext, n_int=n_int,
+        n_cite_patterns=len(cp), unsupported_count=unsup_count,
+        fetch_error=text.startswith("FETCH_ERROR"), topic_hits=topic_hits,
+    )
+
+
+def run_audit(config: AuditConfig, progress_cb=None):
+    results = []
+    for i, url in enumerate(config.urls):
+        if progress_cb: progress_cb(i, len(config.urls), url)
+        title, text, links, raw = fetch_page(url)
+        results.append(score_page(url, title, text, links, raw, config))
+    return results
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  METRIC METADATA
+# ─────────────────────────────────────────────────────────────────────────────
+
+METRIC_META = [
+    {"key":"cqs","name":"Citation Quality Score (CQS)","weight":"Composite",
+     "measures":"Weighted average of all 16 metrics.",
+     "why":"The headline score (0–100). G≥0.70 correlates with 78% cross-engine citation rate (GEO-16 study). Rewards pages that perform well across all dimensions.",
+     "ranges":"≥70 = Strong · 45–69 = Moderate · <45 = Needs Work"},
+    {"key":"citation_density","name":"Citation Density","weight":"9%",
+     "measures":"Inline citations + external links per 1,000 words.",
+     "why":"Perplexity's RAG pipeline up-weights pages with dense citation patterns during retrieval. Aim for ≥8 per 1k words.",
+     "ranges":"≥60 = Strong · 35–59 = Moderate · <35 = Weak"},
+    {"key":"link_ratio","name":"Internal vs External Link Ratio","weight":"4%",
+     "measures":"Percentage of links pointing outside the domain vs internal.",
+     "why":"30–60% external signals open, well-researched content. Over-internal = siloed; over-external = potentially thin.",
+     "ranges":"30–60% ext = Strong · <15% or >80% = Weak"},
+    {"key":"source_diversity","name":"Source Diversity Score","weight":"7%",
+     "measures":"Number of distinct external root domains cited.",
+     "why":"7+ distinct sources signals broad original research. AI systems favor content that synthesizes multiple authoritative perspectives.",
+     "ranges":"7+ domains = Strong · 4–6 = Moderate · <4 = Weak"},
+    {"key":"authority","name":"Authority Signal Score","weight":"13%",
+     "measures":"Average domain authority of cited external sources.",
+     "why":"Google AIO has 4.2× odds ratio for citing pages that reference high-authority sources (.gov, .edu, peer-reviewed journals).",
+     "ranges":"≥75 = Strong · 50–74 = Moderate · <50 = Weak"},
+    {"key":"topical_relevance","name":"Topical Relevance (Multi-Topic)","weight":"12%",
+     "measures":"Overlap between ALL defined topics (primary + secondary) and text surrounding citation patterns.",
+     "why":"This metric solves the 'one keyword' problem — it checks whether citations appear near ALL topics you defined, not just the primary keyword.",
+     "ranges":"≥65 = Strong · 35–64 = Moderate · <35 = Weak"},
+    {"key":"unsupported_claims","name":"Unsupported Claims Detection","weight":"9%",
+     "measures":"Strong-assertion sentences with no detectable citation nearby.",
+     "why":"Every 'always', 'proven', or 'revolutionary' without a source is a credibility liability that reduces citation probability.",
+     "ranges":"0 claims = 100 · each claim −11 pts"},
+    {"key":"placement","name":"Citation Placement Score","weight":"6%",
+     "measures":"Whether citations appear in intro (first 25%), mid-body, and conclusion.",
+     "why":"90% of top Perplexity citations place evidence in the first visible section. Distributed placement signals consistent research.",
+     "ranges":"All 3 zones = Strong · 1–2 = Moderate · None = Weak"},
+    {"key":"geo_readiness","name":"GEO / AI-Citation Readiness","weight":"9%",
+     "measures":"Density of direct-answer passages, FAQ blocks, definitions, and numerical data.",
+     "why":"Pages with Q&A patterns and definitional statements are 3–5× more likely to be cited verbatim by AI Overviews and Perplexity.",
+     "ranges":"≥70 = Strong · 40–69 = Moderate · <40 = Weak"},
+    {"key":"structure","name":"Structure Score","weight":"6%",
+     "measures":"Section headings, numbers, appropriate length, intro/conclusion signals.",
+     "why":"AI crawlers parse structure before content. Google AIO prefers Semantic HTML and well-organized pages.",
+     "ranges":"≥70 = Strong · 45–69 = Moderate · <45 = Weak"},
+    {"key":"freshness","name":"Content Freshness","weight":"4%",
+     "measures":"Presence of current or recent year references in body text.",
+     "why":"Freshness is one of the Big Three GEO-16 pillars. AI systems prioritize recency for time-sensitive queries.",
+     "ranges":"Current year = 88 · Previous = 70 · 2 years ago = 50 · Older = 28"},
+    {"key":"schema_signals","name":"Schema / Structured Data Signals","weight":"6%",
+     "measures":"JSON-LD, Open Graph, FAQ schema, HowTo schema, breadcrumb markup in HTML.",
+     "why":"Schema is the #1 GEO-16 pillar for machine-readable content. FAQ and HowTo schema directly enable AI extraction.",
+     "ranges":"JSON-LD + FAQ/HowTo + OG = Strong · Partial = Moderate · None = Weak"},
+    {"key":"bluf_score","name":"BLUF Score (Bottom-Line-Up-Front)","weight":"7%",
+     "measures":"Whether core answer and primary topic appear in the first 100 words.",
+     "why":"90% of top Perplexity citations place the answer in the opening paragraph. If the answer isn't upfront, it may be missed entirely.",
+     "ranges":"Core answer + topic in first 100w = Strong · Partial = Moderate · Missing = Weak"},
+    {"key":"earned_media","name":"Earned Media Signals","weight":"5%",
+     "measures":"Links to or mentions of high-authority third-party platforms (Reddit, Wikipedia, Quora, press coverage).",
+     "why":"ChatGPT and Claude return >80% earned media in many sectors. Third-party validation signals broader credibility.",
+     "ranges":"3+ earned media refs = Strong · 1–2 = Moderate · None = Weak"},
+    {"key":"content_depth","name":"Content Depth (Multi-Topic Coverage)","weight":"7%",
+     "measures":"How many secondary topics you defined receive meaningful coverage (≥2 mentions).",
+     "why":"Solves the 'one keyword' problem. Broad coverage of secondary topics = broader citation surface across query fan-out.",
+     "ranges":"All secondary topics covered = Strong · >50% = Moderate · <50% = Weak"},
+    {"key":"readability","name":"Readability Score","weight":"4%",
+     "measures":"Flesch Reading Ease approximation based on sentence length and word complexity.",
+     "why":"AI Overviews favor 'linguistically predictable' content. Target Flesch 60–75. Overly complex text reduces extraction reliability.",
+     "ranges":"Flesch 60–75 = Strong · 45–59 or 76–85 = Moderate · <45 or >85 = Weak"},
+    {"key":"meta_freshness","name":"Metadata & Timestamp Freshness","weight":"2%",
+     "measures":"Published/updated timestamps and current-year references in metadata and HTML head.",
+     "why":"Missing or stale timestamps reduce a page's likelihood of appearing in AI responses about current events or trends.",
+     "ranges":"Current-year timestamp in meta = Strong · Generic date = Moderate · None = Weak"},
+]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  CHART BUILDERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _col(s): return "#22c55e" if s>=70 else ("#f5b800" if s>=45 else "#ef4444")
+
+
+def make_radar_chart(result: PageResult):
+    import matplotlib.pyplot as plt
+    import numpy as np
+    labels = ["CiteDens","LinkRatio","Diversity","Authority","Topical","Unsupported",
+              "Placement","GEO","Structure","Freshness","Schema","BLUF",
+              "Earned","Depth","Readability","Meta"]
+    vals = [result.scores.citation_density, result.scores.link_ratio,
+            result.scores.source_diversity, result.scores.authority,
+            result.scores.topical_relevance, result.scores.unsupported_claims,
+            result.scores.placement, result.scores.geo_readiness,
+            result.scores.structure, result.scores.freshness,
+            result.scores.schema_signals, result.scores.bluf_score,
+            result.scores.earned_media, result.scores.content_depth,
+            result.scores.readability, result.scores.meta_freshness]
+    N = len(labels)
+    angles = [n/N*2*np.pi for n in range(N)] + [0]
+    vals_p = vals + vals[:1]
+    fig, ax = plt.subplots(figsize=(5,5), subplot_kw=dict(polar=True))
+    fig.patch.set_facecolor("#0d1017"); ax.set_facecolor("#0d1017")
+    ax.set_theta_offset(np.pi/2); ax.set_theta_direction(-1)
+    ax.set_xticks(angles[:-1]); ax.set_xticklabels(labels, color="#9a9890", fontsize=6.5)
+    ax.set_ylim(0,100); ax.set_yticks([25,50,75,100])
+    ax.set_yticklabels(["25","50","75","100"], color="#3a4050", fontsize=5.5)
+    ax.grid(color="#1e2430", linewidth=0.5); ax.spines["polar"].set_color("#1e2430")
+    fc = _col(result.cqs)
+    ax.plot(angles, vals_p, color=fc, linewidth=1.8)
+    ax.fill(angles, vals_p, alpha=0.16, color=fc)
+    ax.set_title(f"CQS {result.cqs}/100", color="#f5b800", fontsize=11, fontweight="bold", pad=14)
+    plt.tight_layout(); return fig
+
+
+def make_bar_chart(results):
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(9, max(2.8, len(results)*0.8)))
+    fig.patch.set_facecolor("#0d1017"); ax.set_facecolor("#0d1017")
+    titles = [r.title[:36]+"…" if len(r.title)>36 else r.title for r in results]
+    scores = [r.cqs for r in results]
+    colors = [_col(s) for s in scores]
+    bars = ax.barh(range(len(scores)), scores, color=colors, height=0.52, alpha=0.9)
+    ax.set_yticks(range(len(scores))); ax.set_yticklabels(titles, color="#c8c6c0", fontsize=9)
+    ax.set_xlabel("Citation Quality Score (CQS)", color="#7a7870", fontsize=9)
+    ax.set_xlim(0,108)
+    ax.axvline(70, color="#22c55e", lw=0.8, ls="--", alpha=0.45, label="Strong ≥70")
+    ax.axvline(45, color="#f5b800", lw=0.8, ls="--", alpha=0.45, label="Moderate ≥45")
+    ax.legend(fontsize=7, labelcolor="#7a7870", facecolor="#0d1017", edgecolor="#1e2430")
+    ax.set_title("Citation Quality Score — All Pages", color="#f5b800", fontsize=10,
+                 fontweight="bold", pad=8)
+    ax.tick_params(colors="#3a4050")
+    for sp in ax.spines.values(): sp.set_edgecolor("#1e2430")
+    for bar, sc in zip(bars, scores):
+        ax.text(sc+1.2, bar.get_y()+bar.get_height()/2, str(sc),
+                va="center", color="#e8e6e0", fontsize=9, fontweight="bold")
+    plt.tight_layout(pad=0.8); return fig
+
+
+def make_metric_heatmap(results):
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.colors import LinearSegmentedColormap
+    keys = ["citation_density","link_ratio","source_diversity","authority",
+            "topical_relevance","unsupported_claims","placement","geo_readiness",
+            "structure","freshness","schema_signals","bluf_score",
+            "earned_media","content_depth","readability","meta_freshness"]
+    xlabels = ["CiteDens","Links","Divrsty","Authority","Topical","Unsupd",
+               "Placmnt","GEO","Struct","Fresh","Schema","BLUF",
+               "Earned","Depth","Readble","Meta"]
+    data = [[getattr(r.scores,k) for k in keys] for r in results]
+    ylabels = [r.title[:26]+"…" if len(r.title)>26 else r.title for r in results]
+    arr = np.array(data, dtype=float)
+    fig, ax = plt.subplots(figsize=(14, max(2.8, len(results)*0.8+1.2)))
+    fig.patch.set_facecolor("#0a0c10"); ax.set_facecolor("#0a0c10")
+    cmap = LinearSegmentedColormap.from_list("geo",["#400000","#7a3500","#0d3a1a"],N=256)
+    im = ax.imshow(arr, cmap=cmap, aspect="auto", vmin=0, vmax=100)
+    ax.set_xticks(range(len(xlabels))); ax.set_xticklabels(xlabels, rotation=40, ha="right", color="#9a9890", fontsize=8)
+    ax.set_yticks(range(len(ylabels))); ax.set_yticklabels(ylabels, color="#c8c6c0", fontsize=8.5)
+    ax.set_title("16-Metric Heatmap — All Pages", color="#f5b800", fontsize=10, fontweight="bold", pad=10)
+    for i in range(len(results)):
+        for j in range(len(keys)):
+            ax.text(j, i, str(int(arr[i,j])), ha="center", va="center",
+                    color="#e8e6e0", fontsize=6.5, fontweight="bold")
+    cb = plt.colorbar(im, ax=ax, pad=0.01, shrink=0.75)
+    cb.ax.yaxis.set_tick_params(color="#3a4050", labelsize=7)
+    plt.tight_layout(pad=0.6); return fig
+
+
+def make_topic_coverage_chart(results, all_topics):
+    import matplotlib.pyplot as plt
+    import numpy as np
+    if not all_topics or not results: return None
+    data = [[min(results[i].topic_hits.get(t,0), 15) for t in all_topics] for i in range(len(results))]
+    arr = np.array(data, dtype=float)
+    ylabels = [r.title[:24]+"…" if len(r.title)>24 else r.title for r in results]
+    xlabels = [t[:18]+"…" if len(t)>18 else t for t in all_topics]
+    fig, ax = plt.subplots(figsize=(max(6, len(all_topics)*1.4), max(2.5, len(results)*0.8+1)))
+    fig.patch.set_facecolor("#0d1017"); ax.set_facecolor("#0d1017")
+    from matplotlib.colors import LinearSegmentedColormap
+    cmap2 = LinearSegmentedColormap.from_list("tc",["#3a0505","#854d0e","#14532d"],N=256)
+    im = ax.imshow(arr, cmap=cmap2, aspect="auto", vmin=0, vmax=15)
+    ax.set_xticks(range(len(xlabels))); ax.set_xticklabels(xlabels, rotation=30, ha="right", color="#c8c6c0", fontsize=9)
+    ax.set_yticks(range(len(ylabels))); ax.set_yticklabels(ylabels, color="#c8c6c0", fontsize=9)
+    ax.set_title("Topic Coverage Matrix", color="#f5b800", fontsize=10, fontweight="bold", pad=8)
+    for i in range(len(results)):
+        for j in range(len(all_topics)):
+            v = int(arr[i,j])
+            label = str(v) if v>0 else "—"
+            ax.text(j, i, label, ha="center", va="center", color="#e8e6e0", fontsize=8, fontweight="bold")
+    plt.tight_layout(pad=0.6); return fig
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  PDF BUILDER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def build_pdf(results, config: AuditConfig, notes_md: str) -> bytes:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors as C
+    from reportlab.lib.units import cm
+    from reportlab.lib.enums import TA_CENTER, TA_RIGHT
+    from reportlab.lib.styles import ParagraphStyle as PS
+    from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table,
+        TableStyle, HRFlowable, KeepTogether, PageBreak, Image as RLImage)
+    import matplotlib.pyplot as plt
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4,
+        leftMargin=2*cm, rightMargin=2*cm, topMargin=2*cm, bottomMargin=2.2*cm)
+
+    # PDF palette — black text on white
+    DARK=C.HexColor("#111111"); SUB=C.HexColor("#333333"); MID=C.HexColor("#555555")
+    LIGHT=C.HexColor("#888888"); ACCENT=C.HexColor("#b08800")
+    GREEN=C.HexColor("#166534"); AMBER=C.HexColor("#92400e"); RED=C.HexColor("#991b1b")
+    ROW1=C.HexColor("#f8f6f0"); ROW2=C.white; HDR=C.HexColor("#1a1a1a"); BORDER=C.HexColor("#d0ccc0")
+    today = datetime.datetime.now().strftime("%B %d, %Y")
+
+    def p(txt, **kw): return Paragraph(str(txt), PS("x", **kw))
+    def tc(s): return GREEN if s>=70 else (AMBER if s>=45 else RED)
+
+    story = []
+
+    # ── Cover ──────────────────────────────────────────────────────────────────
+    story.append(p(config.brand_name, fontSize=24, fontName="Helvetica-Bold", textColor=ACCENT, spaceAfter=3))
+    story.append(p("AI Citation & GEO Audit Report", fontSize=12, fontName="Helvetica", textColor=MID, spaceAfter=14))
+    story.append(HRFlowable(width="100%", thickness=2, color=ACCENT, spaceAfter=14))
+
+    meta_rows = [
+        [p("Client:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+         p(config.client_name or "—", fontName="Helvetica", fontSize=9.5, textColor=DARK),
+         p("Report Date:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+         p(today, fontName="Helvetica", fontSize=9.5, textColor=DARK)],
+        [p("Primary Topic:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+         p(config.primary_topic or "—", fontName="Helvetica", fontSize=9.5, textColor=DARK),
+         p("Prepared by:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+         p(config.preparer or "—", fontName="Helvetica", fontSize=9.5, textColor=DARK)],
+        [p("Secondary Topics:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+         p(", ".join(config.secondary_topics) or "None", fontName="Helvetica", fontSize=9, textColor=DARK),
+         p("Content Type:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+         p(config.content_type.title(), fontName="Helvetica", fontSize=9.5, textColor=DARK)],
+        [p("Pages Audited:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+         p(str(len(results)), fontName="Helvetica", fontSize=9.5, textColor=DARK),
+         p("Package:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+         p(config.package, fontName="Helvetica", fontSize=9.5, textColor=DARK)],
+    ]
+    if config.target_audience:
+        meta_rows.append([p("Target Audience:", fontName="Helvetica-Bold", fontSize=9.5, textColor=ACCENT),
+                          p(config.target_audience, fontName="Helvetica", fontSize=9, textColor=DARK),
+                          p("", fontSize=8, textColor=DARK), p("", fontSize=8, textColor=DARK)])
+    mt = Table(meta_rows, colWidths=[3.5*cm, 6*cm, 3.5*cm, 4.5*cm])
+    mt.setStyle(TableStyle([("ROWBACKGROUNDS",(0,0),(-1,-1),[ROW1,ROW2]),
+        ("GRID",(0,0),(-1,-1),0.4,BORDER),("TOPPADDING",(0,0),(-1,-1),5),
+        ("BOTTOMPADDING",(0,0),(-1,-1),5),("LEFTPADDING",(0,0),(-1,-1),8)]))
+    story.append(mt); story.append(Spacer(1,14))
+
+    # ── Executive Notes ────────────────────────────────────────────────────────
+    if notes_md.strip():
+        story.append(p("Executive Summary", fontSize=14, fontName="Helvetica-Bold",
+                       textColor=ACCENT, spaceBefore=8, spaceAfter=5))
+        story.append(HRFlowable(width="100%", thickness=0.5, color=BORDER, spaceAfter=8))
+        for line in notes_md.splitlines():
+            line = line.strip()
+            if not line: story.append(Spacer(1,4))
+            elif line.startswith("# "): story.append(p(line[2:], fontSize=13, fontName="Helvetica-Bold", textColor=ACCENT, spaceBefore=10, spaceAfter=3))
+            elif line.startswith("## "): story.append(p(line[3:], fontSize=11, fontName="Helvetica-Bold", textColor=DARK, spaceBefore=7, spaceAfter=2))
+            elif line.startswith("### "): story.append(p(line[4:], fontSize=10, fontName="Helvetica-Bold", textColor=SUB, spaceBefore=5, spaceAfter=2))
+            elif line.startswith(("- ","* ")): story.append(p(f"•  {line[2:]}", fontSize=9.5, fontName="Helvetica", textColor=SUB, leftIndent=14, spaceAfter=2))
+            elif re.match(r'^\d+\. ', line): story.append(p(line, fontSize=9.5, fontName="Helvetica", textColor=SUB, leftIndent=14, spaceAfter=2))
+            elif line.startswith("> "): story.append(p(line[2:], fontSize=9, fontName="Helvetica-Oblique", textColor=MID, leftIndent=18, spaceAfter=2))
+            elif line == "---": story.append(HRFlowable(width="100%", thickness=0.3, color=BORDER, spaceBefore=3, spaceAfter=3))
+            else:
+                cl = re.sub(r'\*\*(.+?)\*\*',r'\1',line); cl = re.sub(r'\*(.+?)\*',r'\1',cl)
+                story.append(p(cl, fontSize=9.5, fontName="Helvetica", textColor=SUB, leading=14, spaceAfter=3))
+        story.append(Spacer(1,10))
+
+    # ── KPI ────────────────────────────────────────────────────────────────────
+    sorted_r = sorted(results, key=lambda x: x.cqs)
+    avg_cqs  = int(sum(r.cqs for r in results)/len(results))
+    n_strong = sum(1 for r in results if r.cqs>=70)
+    n_weak   = sum(1 for r in results if r.cqs<45)
+    avg_wc   = int(sum(r.word_count for r in results)/len(results))
+
+    story.append(p("Audit Overview", fontSize=14, fontName="Helvetica-Bold", textColor=ACCENT, spaceBefore=4, spaceAfter=5))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=BORDER, spaceAfter=8))
+    kd = [
+        [p("Metric",fontName="Helvetica-Bold",fontSize=9,textColor=C.white),
+         p("Value",fontName="Helvetica-Bold",fontSize=9,textColor=C.white),
+         p("Status",fontName="Helvetica-Bold",fontSize=9,textColor=C.white)],
+        [p("Avg Citation Quality Score",fontName="Helvetica",fontSize=9.5,textColor=DARK),
+         p(f"{avg_cqs}/100",fontName="Helvetica-Bold",fontSize=9.5,textColor=tc(avg_cqs)),
+         p("Good" if avg_cqs>=65 else "Needs Work",fontSize=9.5,fontName="Helvetica",textColor=SUB)],
+        [p("Strong Pages (≥70)",fontName="Helvetica",fontSize=9.5,textColor=DARK),
+         p(f"{n_strong}/{len(results)}",fontName="Helvetica-Bold",fontSize=9.5,textColor=GREEN if n_strong>0 else RED),
+         p("✓" if n_strong>=max(1,len(results)//2) else "Low",fontSize=9.5,fontName="Helvetica",textColor=SUB)],
+        [p("Pages Needing Attention",fontName="Helvetica",fontSize=9.5,textColor=DARK),
+         p(f"{n_weak}/{len(results)}",fontName="Helvetica-Bold",fontSize=9.5,textColor=RED if n_weak>0 else GREEN),
+         p("Action Required" if n_weak>0 else "None",fontSize=9.5,fontName="Helvetica",textColor=SUB)],
+        [p("Avg Word Count",fontName="Helvetica",fontSize=9.5,textColor=DARK),
+         p(f"{avg_wc:,}",fontName="Helvetica-Bold",fontSize=9.5,textColor=DARK),
+         p("Good" if avg_wc>=800 else "Too Short",fontSize=9.5,fontName="Helvetica",textColor=SUB)],
+        [p("Topics Defined",fontName="Helvetica",fontSize=9.5,textColor=DARK),
+         p(f"1 + {len(config.secondary_topics)} secondary",fontName="Helvetica-Bold",fontSize=9.5,textColor=DARK),
+         p(config.primary_topic[:30],fontSize=9,fontName="Helvetica-Oblique",textColor=MID)],
+    ]
+    kt = Table(kd, colWidths=[8.5*cm,4*cm,5*cm])
+    kt.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),HDR),("ROWBACKGROUNDS",(0,1),(-1,-1),[ROW1,ROW2]),
+        ("GRID",(0,0),(-1,-1),0.4,BORDER),("TOPPADDING",(0,0),(-1,-1),5),
+        ("BOTTOMPADDING",(0,0),(-1,-1),5),("LEFTPADDING",(0,0),(-1,-1),8)]))
+    story.append(kt); story.append(Spacer(1,12))
+
+    # Bar chart
+    fb = make_bar_chart(results); bb = io.BytesIO()
+    fb.savefig(bb, format="png", dpi=130, facecolor="#0d1017"); plt.close(fb); bb.seek(0)
+    story.append(RLImage(bb, width=16*cm, height=max(4*cm, len(results)*1.5*cm)))
+    story.append(Spacer(1,12))
+
+    # ── Score table + heatmap ──────────────────────────────────────────────────
+    if config.inc_table:
+        story.append(PageBreak())
+        story.append(p("Score Breakdown — All 16 Metrics", fontSize=14, fontName="Helvetica-Bold", textColor=ACCENT, spaceAfter=5))
+        story.append(HRFlowable(width="100%", thickness=0.5, color=BORDER, spaceAfter=8))
+        hdrs=["Page","CQS","CiteDens","Links","Div","Auth","Topic","Unsup","Place","GEO","Struct","Fresh","Schema","BLUF","Earned","Depth","Read","Meta"]
+        td=[[p(h,fontName="Helvetica-Bold",fontSize=7,textColor=C.white) for h in hdrs]]
+        for r in sorted_r:
+            s=r.scores
+            td.append([p(r.title[:26],fontName="Helvetica",fontSize=7.5,textColor=DARK),
+                p(str(r.cqs),fontName="Helvetica-Bold",fontSize=7.5,textColor=tc(r.cqs)),
+                p(str(s.citation_density),fontSize=7.5,fontName="Helvetica",textColor=tc(s.citation_density)),
+                p(str(s.link_ratio),fontSize=7.5,fontName="Helvetica",textColor=tc(s.link_ratio)),
+                p(str(s.source_diversity),fontSize=7.5,fontName="Helvetica",textColor=tc(s.source_diversity)),
+                p(str(s.authority),fontSize=7.5,fontName="Helvetica",textColor=tc(s.authority)),
+                p(str(s.topical_relevance),fontSize=7.5,fontName="Helvetica",textColor=tc(s.topical_relevance)),
+                p(str(s.unsupported_claims),fontSize=7.5,fontName="Helvetica",textColor=tc(s.unsupported_claims)),
+                p(str(s.placement),fontSize=7.5,fontName="Helvetica",textColor=tc(s.placement)),
+                p(str(s.geo_readiness),fontSize=7.5,fontName="Helvetica",textColor=tc(s.geo_readiness)),
+                p(str(s.structure),fontSize=7.5,fontName="Helvetica",textColor=tc(s.structure)),
+                p(str(s.freshness),fontSize=7.5,fontName="Helvetica",textColor=tc(s.freshness)),
+                p(str(s.schema_signals),fontSize=7.5,fontName="Helvetica",textColor=tc(s.schema_signals)),
+                p(str(s.bluf_score),fontSize=7.5,fontName="Helvetica",textColor=tc(s.bluf_score)),
+                p(str(s.earned_media),fontSize=7.5,fontName="Helvetica",textColor=tc(s.earned_media)),
+                p(str(s.content_depth),fontSize=7.5,fontName="Helvetica",textColor=tc(s.content_depth)),
+                p(str(s.readability),fontSize=7.5,fontName="Helvetica",textColor=tc(s.readability)),
+                p(str(s.meta_freshness),fontSize=7.5,fontName="Helvetica",textColor=tc(s.meta_freshness)),
+            ])
+        bt=Table(td, colWidths=[3.8*cm]+[0.82*cm]*17)
+        bt.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),HDR),("ROWBACKGROUNDS",(0,1),(-1,-1),[ROW1,ROW2]),
+            ("GRID",(0,0),(-1,-1),0.3,BORDER),("ALIGN",(1,0),(-1,-1),"CENTER"),
+            ("TOPPADDING",(0,0),(-1,-1),4),("BOTTOMPADDING",(0,0),(-1,-1),4),("LEFTPADDING",(0,0),(-1,-1),4)]))
+        story.append(bt); story.append(Spacer(1,12))
+        fh=make_metric_heatmap(results); hb=io.BytesIO()
+        fh.savefig(hb,format="png",dpi=110,facecolor="#0a0c10"); plt.close(fh); hb.seek(0)
+        story.append(RLImage(hb,width=17*cm,height=max(4*cm,len(results)*1.2*cm+2*cm)))
+        story.append(Spacer(1,10))
+
+        # Topic coverage chart
+        all_topics = [config.primary_topic]+config.secondary_topics
+        if len(all_topics)>1:
+            ftc=make_topic_coverage_chart(results, all_topics)
+            if ftc:
+                tcb=io.BytesIO(); ftc.savefig(tcb,format="png",dpi=110,facecolor="#0d1017")
+                plt.close(ftc); tcb.seek(0)
+                story.append(RLImage(tcb,width=16*cm,height=max(3*cm,len(results)*1.0*cm+2*cm)))
+                story.append(Spacer(1,10))
+
+    # ── Per-page detail ────────────────────────────────────────────────────────
+    story.append(PageBreak())
+    story.append(p("Detailed Page Findings", fontSize=14, fontName="Helvetica-Bold", textColor=ACCENT, spaceAfter=5))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=BORDER, spaceAfter=8))
+
+    for idx, r in enumerate(sorted_r, 1):
+        els=[]
+        hr=Table([[p(f"{idx}. {r.title[:55]}",fontName="Helvetica-Bold",fontSize=10.5,textColor=DARK),
+                   p(f"CQS {r.cqs}/100",fontName="Helvetica-Bold",fontSize=10.5,textColor=tc(r.cqs),alignment=TA_RIGHT)]],
+                 colWidths=[13.5*cm,4*cm])
+        hr.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),("LEFTPADDING",(0,0),(-1,-1),0)]))
+        els.append(hr)
+        els.append(p(r.url[:90],fontName="Courier",fontSize=7.5,textColor=LIGHT,spaceAfter=5))
+
+        # Radar
+        fr=make_radar_chart(r); rb=io.BytesIO()
+        fr.savefig(rb,format="png",dpi=110,facecolor="#0d1017"); plt.close(fr); rb.seek(0)
+        els.append(RLImage(rb,width=6*cm,height=6*cm)); els.append(Spacer(1,4))
+
+        # Topic table
+        all_topics=[config.primary_topic]+config.secondary_topics
+        tc_rows=[[p("Topic",fontName="Helvetica-Bold",fontSize=8.5,textColor=C.white),
+                  p("Mentions",fontName="Helvetica-Bold",fontSize=8.5,textColor=C.white),
+                  p("Coverage",fontName="Helvetica-Bold",fontSize=8.5,textColor=C.white)]]
+        for t in all_topics:
+            hits=r.topic_hits.get(t,0)
+            cov="Strong" if hits>=5 else ("Moderate" if hits>=2 else "Weak")
+            tc_rows.append([p(t[:35],fontName="Helvetica",fontSize=8.5,textColor=DARK),
+                p(str(hits),fontName="Helvetica-Bold",fontSize=8.5,textColor=GREEN if hits>=5 else(AMBER if hits>=2 else RED)),
+                p(cov,fontName="Helvetica",fontSize=8.5,textColor=GREEN if cov=="Strong" else(AMBER if cov=="Moderate" else RED))])
+        tct=Table(tc_rows,colWidths=[8*cm,3*cm,6.5*cm])
+        tct.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),HDR),("ROWBACKGROUNDS",(0,1),(-1,-1),[ROW1,ROW2]),
+            ("GRID",(0,0),(-1,-1),0.3,BORDER),("TOPPADDING",(0,0),(-1,-1),4),
+            ("BOTTOMPADDING",(0,0),(-1,-1),4),("LEFTPADDING",(0,0),(-1,-1),7)]))
+        els.append(p("Topic Coverage",fontName="Helvetica-Bold",fontSize=9,textColor=DARK,spaceBefore=4,spaceAfter=3))
+        els.append(tct); els.append(Spacer(1,5))
+
+        if config.inc_recs and r.recommendations:
+            els.append(p("Recommendations:",fontName="Helvetica-Bold",fontSize=9,textColor=DARK,spaceAfter=2))
+            for rec in r.recommendations:
+                els.append(p(f"→  {rec}",fontName="Helvetica",fontSize=9,textColor=SUB,leftIndent=12,leading=13,spaceAfter=2))
+        els.append(HRFlowable(width="100%",thickness=0.4,color=BORDER,spaceBefore=10,spaceAfter=6))
+        story.append(KeepTogether(els))
+
+    # ── Appendix ───────────────────────────────────────────────────────────────
+    if config.inc_appendix:
+        story.append(PageBreak())
+        story.append(p("Appendix — Metric Definitions (GEO-16 Framework)", fontSize=14,
+                       fontName="Helvetica-Bold", textColor=ACCENT, spaceAfter=4))
+        story.append(p(f"Compiled by {config.brand_name} · {today}",
+                       fontName="Helvetica", fontSize=8.5, textColor=LIGHT, spaceAfter=10))
+        story.append(HRFlowable(width="100%", thickness=1.5, color=ACCENT, spaceAfter=12))
+        for m in METRIC_META:
+            aels=[]
+            aels.append(p(f"{m['name']}  ·  {m['weight']}",fontName="Helvetica-Bold",
+                          fontSize=10.5,textColor=ACCENT,spaceAfter=2))
+            aels.append(p(f"Measures: {m['measures']}",fontName="Helvetica-Oblique",
+                          fontSize=9,textColor=MID,spaceAfter=3))
+            aels.append(p(f"Why it matters: {m['why']}",fontName="Helvetica",
+                          fontSize=9,textColor=SUB,leading=13,spaceAfter=3))
+            aels.append(p(f"Score guide: {m['ranges']}",fontName="Helvetica-Bold",
+                          fontSize=8.5,textColor=tc(60),spaceAfter=5))
+            aels.append(HRFlowable(width="100%",thickness=0.3,color=BORDER,spaceAfter=8))
+            story.append(KeepTogether(aels))
+
+    # Footer
+    story.append(Spacer(1,16))
+    story.append(HRFlowable(width="100%",thickness=0.5,color=BORDER))
+    story.append(Spacer(1,5))
+    story.append(p(f"Report by {config.brand_name} · {today} · aigeopacific.streamlit.app",
+                   fontName="Helvetica",fontSize=7.5,textColor=LIGHT,alignment=TA_CENTER))
+    story.append(p("Scores are heuristic-based signals indicating AI-citation readiness, not guaranteed rankings.",
+                   fontName="Helvetica",fontSize=7,textColor=C.HexColor("#bbbbbb"),alignment=TA_CENTER))
+    doc.build(story)
+    return buf.getvalue()
+Above citation engine
+    ----------------------------------------------------------
+    -----------------------+----------+
+    ------------------------------
+    -------------------------
+Below is ai citation analyser
+------------------------------------
++---------------------------------------------------+--+
+
+"""
+2_🔗_AI_Citation_Analyzer.py — AiGeoPacific
+UI layer only. All logic lives in citation_engine.py (same directory / modules/).
+Drop citation_engine.py into your project root or modules/ folder.
+"""
+import sys, os
+# Allow importing citation_engine from same directory or project root
+sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import io
+import datetime
+import streamlit as st
+
+# ── Page config ───────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="AI Citation Analyzer · AiGeoPacific",
+    page_icon="🔗",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── CSS ───────────────────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Mono:wght@400;500&family=DM+Sans:ital,wght@0,300;0,400;0,500;1,300&display=swap');
+
+html,body,[data-testid="stAppViewContainer"]{background:#0a0c10!important;color:#e8e6e0!important;font-family:'DM Sans',sans-serif}
+[data-testid="stSidebar"]{background:#0d1017!important;border-right:1px solid #1e2430}
+[data-testid="stSidebar"] *{color:#c8c6c0!important}
+header[data-testid="stHeader"]{background:transparent!important}
+
+/* inputs */
+textarea,input[type="text"],[data-testid="stTextArea"] textarea,[data-testid="stTextInput"] input{
+    background:#0d1017!important;color:#e8e6e0!important;border:1px solid #1e2430!important;
+    border-radius:3px!important;font-family:'DM Mono',monospace!important;font-size:0.85rem!important}
+[data-testid="stTextArea"] label,[data-testid="stTextInput"] label,
+[data-testid="stSelectbox"] label,[data-testid="stRadio"] label{color:#9a9890!important;font-size:0.82rem!important;font-weight:500!important}
+[data-testid="stSelectbox"] div,[data-testid="stSelectbox"] span{color:#e8e6e0!important;font-size:0.88rem!important}
+[data-testid="stRadio"] div[role="radiogroup"] label{color:#c8c6c0!important;font-size:0.9rem!important}
+
+/* buttons */
+.stButton button{background:#f5b800!important;color:#0a0c10!important;font-family:'Syne',sans-serif!important;
+    font-weight:700!important;border:none!important;border-radius:2px!important;
+    letter-spacing:.04em;font-size:0.95rem!important;padding:0.55rem 1.4rem!important}
+.stButton button:hover{background:#ffd040!important}
+
+/* tabs */
+[data-testid="stTabs"] [data-baseweb="tab-list"]{background:#0d1017!important;border-bottom:1px solid #1e2430!important;gap:0!important}
+[data-testid="stTabs"] [data-baseweb="tab"]{background:transparent!important;color:#555c6e!important;
+    font-family:'DM Mono',monospace!important;font-size:0.8rem!important;letter-spacing:.08em!important;
+    padding:.65rem 1.5rem!important;border-bottom:2px solid transparent!important}
+[data-testid="stTabs"] [aria-selected="true"]{color:#f5b800!important;border-bottom:2px solid #f5b800!important}
+[data-testid="stTabs"] [data-baseweb="tab-panel"]{background:#0d1017!important;
+    border:1px solid #1e2430!important;border-top:none!important;
+    padding:1.6rem!important;border-radius:0 0 3px 3px!important}
+
+/* expanders */
+[data-testid="stExpander"]{border:1px solid #1e2430!important;background:#0d1017!important;border-radius:3px!important}
+[data-testid="stExpander"] summary{color:#f5b800!important;font-family:'DM Mono',monospace!important;font-size:0.82rem!important}
+[data-testid="stExpander"] p,[data-testid="stExpander"] li{font-size:0.9rem!important;line-height:1.65!important}
+
+/* metrics */
+[data-testid="stMetric"]{background:#0d1017;border:1px solid #1e2430;padding:1rem 1.3rem;border-radius:3px}
+[data-testid="stMetricValue"]{color:#f5b800!important;font-family:'Syne',sans-serif!important;font-weight:800!important;font-size:1.5rem!important}
+[data-testid="stMetricLabel"]{color:#7a7870!important;font-family:'DM Mono',monospace!important;font-size:0.72rem!important;text-transform:uppercase;letter-spacing:.1em}
+[data-testid="stMetricDelta"]{font-size:0.8rem!important}
+
+/* progress */
+[data-testid="stProgress"]>div>div{background:#f5b800!important}
+
+/* dataframe */
+[data-testid="stDataFrame"]{border:1px solid #1e2430!important}
+.stDataFrame th{background:#111620!important;color:#f5b800!important;font-family:'DM Mono',monospace!important;font-size:0.78rem!important}
+.stDataFrame td{font-size:0.85rem!important}
+
+/* checkboxes */
+[data-testid="stCheckbox"] label{color:#c8c6c0!important;font-size:0.88rem!important}
+
+/* ── layout tokens ── */
+.eyebrow{font-family:'DM Mono',monospace;font-size:0.7rem;letter-spacing:.18em;text-transform:uppercase;color:#f5b800;margin-bottom:.4rem}
+.hero-title{font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(2rem,4vw,2.8rem);color:#f0ede6;margin:0 0 .5rem;line-height:1.05}
+.hero-lead{font-size:1.05rem;color:#7a7870;line-height:1.72;max-width:680px;margin-bottom:1.4rem}
+.sec-label{font-family:'DM Mono',monospace;font-size:0.7rem;letter-spacing:.16em;text-transform:uppercase;color:#f5b800;margin:1.8rem 0 .3rem}
+.sec-title{font-family:'Syne',sans-serif;font-weight:700;font-size:1.3rem;color:#f0ede6;margin:0 0 .6rem}
+.body-p{font-size:0.95rem;color:#7a7870;line-height:1.7;margin-bottom:.8rem}
+.divider{border:none;border-top:1px solid #1a1e28;margin:2.5rem 0}
+
+/* stat strip */
+.stat-strip{display:flex;gap:1px;background:#1e2430;border:1px solid #1e2430;border-radius:3px;overflow:hidden;margin:1.2rem 0}
+.stat-blk{flex:1;background:#0d1017;padding:1.2rem 1.4rem}
+.stat-num{font-family:'Syne',sans-serif;font-weight:800;font-size:1.9rem;color:#f5b800;line-height:1}
+.stat-lbl{font-family:'DM Mono',monospace;font-size:0.65rem;letter-spacing:.1em;text-transform:uppercase;color:#3a4050;margin-top:.35rem}
+
+/* input panel */
+.input-panel{border:1px solid rgba(245,184,0,.2);border-radius:4px;background:#0d1017;padding:2rem 2rem 1.5rem}
+.input-section-title{font-family:'Syne',sans-serif;font-weight:700;font-size:2rem;color:#e8e6e0;margin-bottom:.6rem}
+.topic-tag{display:inline-block;font-family:'DM Mono',monospace;font-size:.72rem;padding:3px 10px;border-radius:2px;background:rgba(245,184,0,.1);color:#f5b800;border:1px solid rgba(245,184,0,.25);margin:2px}
+
+/* result card */
+.rcard{border:1px solid #1e2430;border-radius:4px;background:#0d1017;padding:1.8rem;margin-bottom:1.2rem}
+.rcard.strong{border-left:4px solid #22c55e}
+.rcard.moderate{border-left:4px solid #f5b800}
+.rcard.weak{border-left:4px solid #ef4444}
+.rcard-url{font-family:'DM Mono',monospace;font-size:0.78rem;color:#3a4050;margin-bottom:.4rem;word-break:break-all}
+.rcard-title{font-family:'Syne',sans-serif;font-weight:700;font-size:1.1rem;color:#e8e6e0;margin-bottom:.9rem}
+.chip-row{display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.9rem}
+.chip{font-family:'DM Mono',monospace;font-size:0.72rem;padding:4px 10px;border-radius:2px;letter-spacing:.04em}
+.chip.g{background:rgba(34,197,94,.1);color:#22c55e;border:1px solid rgba(34,197,94,.25)}
+.chip.m{background:rgba(245,184,0,.1);color:#f5b800;border:1px solid rgba(245,184,0,.25)}
+.chip.b{background:rgba(239,68,68,.1);color:#ef4444;border:1px solid rgba(239,68,68,.25)}
+.rcard-rec{font-size:0.88rem;color:#7a7870;border-top:1px solid #1a1e28;padding-top:.8rem;margin-top:.8rem;line-height:1.7}
+.rec-item{padding:.3rem 0;display:flex;gap:.5rem}
+.rec-arrow{color:#f5b800;font-family:'DM Mono',monospace;flex-shrink:0}
+
+/* progress bar rows */
+.metric-row{display:flex;align-items:center;gap:.8rem;padding:.4rem 0;border-bottom:1px solid #111620}
+.metric-row:last-child{border-bottom:none}
+.metric-name{font-family:'DM Mono',monospace;font-size:.75rem;color:#9a9890;width:110px;flex-shrink:0}
+.metric-bar-wrap{flex:1;background:#111620;border-radius:2px;height:10px;overflow:hidden}
+.metric-bar{height:10px;border-radius:2px;transition:width .4s}
+.metric-val{font-family:'DM Mono',monospace;font-size:.75rem;font-weight:700;width:32px;text-align:right;flex-shrink:0}
+
+/* callout */
+.callout{border:1px solid rgba(245,184,0,.2);border-left:3px solid #f5b800;background:rgba(245,184,0,.04);border-radius:3px;padding:1.1rem 1.4rem;margin:.8rem 0}
+.callout p{font-size:.9rem;color:#c0bdb5;line-height:1.65;margin:0}
+
+/* how-it-works steps */
+.steps{display:flex;border:1px solid #1e2430;border-radius:3px;overflow:hidden;margin:1rem 0}
+.step{flex:1;padding:1.4rem 1.3rem;border-right:1px solid #1e2430;background:#0d1017}
+.step:last-child{border-right:none}
+.step-num{font-family:'DM Mono',monospace;font-size:.65rem;letter-spacing:.12em;color:#f5b800;margin-bottom:.4rem}
+.step-title{font-family:'Syne',sans-serif;font-weight:700;font-size:.9rem;color:#e8e6e0;margin-bottom:.3rem}
+.step-desc{font-size:.82rem;color:#555c6e;line-height:1.55}
+
+/* feature grid */
+.feat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:1px;background:#1e2430;border:1px solid #1e2430;border-radius:3px;overflow:hidden;margin:1rem 0}
+.feat-card{background:#0d1017;padding:1.6rem}
+.feat-card:hover{background:#101520}
+.feat-icon{font-size:1.6rem;margin-bottom:.7rem;display:block}
+.feat-name{font-family:'Syne',sans-serif;font-weight:700;font-size:.95rem;color:#e8e6e0;margin-bottom:.35rem}
+.feat-desc{font-size:.84rem;color:#555c6e;line-height:1.6}
+
+/* appendix */
+.app-card{border:1px solid #1e2430;border-radius:3px;background:#0d1017;padding:1.2rem 1.4rem;margin-bottom:.6rem}
+.app-name{font-family:'Syne',sans-serif;font-weight:700;font-size:1rem;color:#f5b800;margin-bottom:.2rem}
+.app-weight{font-family:'DM Mono',monospace;font-size:.7rem;color:#3a4050;margin-bottom:.5rem}
+.app-body{font-size:.88rem;color:#9a9890;line-height:1.65}
+
+/* internal links */
+.ilink-row{display:flex;gap:1rem;margin:1.2rem 0;flex-wrap:wrap}
+.ilink-card{flex:1;min-width:220px;border:1px solid #1e2430;border-radius:3px;background:#0d1017;padding:1.2rem 1.4rem;text-decoration:none;transition:border-color .2s}
+.ilink-card:hover{border-color:rgba(245,184,0,.4)}
+.ilink-icon{font-size:1.4rem;margin-bottom:.5rem;display:block}
+.ilink-name{font-family:'Syne',sans-serif;font-weight:700;font-size:.92rem;color:#e8e6e0;margin-bottom:.3rem}
+.ilink-desc{font-size:.82rem;color:#555c6e;line-height:1.5}
+.ilink-arrow{font-family:'DM Mono',monospace;font-size:.72rem;color:#f5b800;margin-top:.6rem}
+
+/* CTA block */
+.cta-block{border:1px solid rgba(245,184,0,.25);border-radius:4px;background:linear-gradient(135deg,#0d1017 60%,rgba(245,184,0,.04) 100%);padding:2.2rem 2.4rem;position:relative;overflow:hidden;margin:1.5rem 0}
+.cta-glow{position:absolute;top:0;right:0;width:100px;height:100px;background:radial-gradient(circle at top right,rgba(245,184,0,.15) 0%,transparent 70%)}
+</style>
+""", unsafe_allow_html=True)
+
+# ── Import engine ─────────────────────────────────────────────────────────────
+try:
+    from citation_engine import (
+        AuditConfig, run_audit, make_radar_chart, make_bar_chart,
+        make_metric_heatmap, make_topic_coverage_chart, build_pdf,
+        METRIC_META,
+    )
+    ENGINE_OK = True
+except ImportError as e:
+    ENGINE_OK = False
+    ENGINE_ERR = str(e)
+
+import matplotlib.pyplot as plt
+
+def chip_cls(s): return "g" if s>=70 else ("m" if s>=45 else "b")
+def col_hex(s):  return "#22c55e" if s>=70 else ("#f5b800" if s>=45 else "#ef4444")
+
+# ── Session state ─────────────────────────────────────────────────────────────
+for k in ["results","audit_complete","notes_md","last_config"]:
+    if k not in st.session_state:
+        st.session_state[k] = [] if k=="results" else (False if k=="audit_complete" else "")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  HERO
+# ═══════════════════════════════════════════════════════════════════════════════
+st.markdown("""
+<div class="eyebrow">★ Primary Client Tool · AiGeoPacific</div>
+<div class="hero-title">AI Citation Analyzer</div>
+<p class="hero-lead">
+  The only SEO audit tool built for the generative search era.
+  Analyze up to 10 pages across 16 GEO-16 metrics — covering citation quality,
+  AI-extraction readiness, multi-topic coverage, schema markup, and earned media signals.
+  Get a client-grade PDF report in minutes.
+</p>
+""", unsafe_allow_html=True)
+
+st.markdown("""
+<div class="stat-strip">
+  <div class="stat-blk"><div class="stat-num">16</div><div class="stat-lbl">GEO-16 metrics scored</div></div>
+  <div class="stat-blk"><div class="stat-num">≥70</div><div class="stat-lbl">CQS = 78% citation rate</div></div>
+  <div class="stat-blk"><div class="stat-num">Multi</div><div class="stat-lbl">topic-aware scoring</div></div>
+  <div class="stat-blk"><div class="stat-num">PDF</div><div class="stat-lbl">client-ready report</div></div>
+  <div class="stat-blk"><div class="stat-num">10</div><div class="stat-lbl">URLs per batch</div></div>
+</div>
+""", unsafe_allow_html=True)
+
+st.markdown('<hr class="divider">', unsafe_allow_html=True)
+
+if not ENGINE_OK:
+    st.error(f" citation_engine.py not found or import failed: `{ENGINE_ERR}`. Place `citation_engine.py` in your project root.")
+    st.stop()
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  INPUT PANEL
+# ═══════════════════════════════════════════════════════════════════════════════
+st.markdown("""
+<div class="input-panel">
+<div class="eyebrow" style="margin-bottom:.6rem">Configure your audit</div>
+""", unsafe_allow_html=True)
+
+# Row 1 — URLs + primary setup
+r1col1, r1col2 = st.columns([3, 2])
+
+with r1col1:
+    st.markdown('<div class="input-section-title"> Pages to Audit</div>', unsafe_allow_html=True)
+    urls_raw = st.text_area(
+        "Paste URLs — one per line",
+        height=200,
+        placeholder="https://client.com/blog/post-1\nhttps://client.com/services/seo\nhttps://client.com/about\n…",
+        help="1–10 URLs. Each must start with http:// or https://"
+    )
+    package = st.selectbox("Audit Package",
+        ["Starter — up to 2 URLs", "Standard — up to 5 URLs", "Pro — up to 10 URLs"], index=1)
+
+with r1col2:
+    st.markdown('<div class="input-section-title"> Topic Definition</div>', unsafe_allow_html=True)
+
+    st.markdown("""
+<p style="font-size:.84rem;color:#555c6e;line-height:1.6;margin-bottom:.8rem">
+  Define the full topic scope — not just one keyword. The analyzer scores each page
+  against your primary intent <em>and</em> all secondary topics simultaneously.
+</p>""", unsafe_allow_html=True)
+
+    primary_topic = st.text_input(
+        "Primary Topic / Core Intent ★",
+        placeholder="e.g.  technical SEO for SaaS companies",
+        help="The main topic this content should dominate. Used as the primary scoring anchor."
+    )
+    secondary_raw = st.text_area(
+        "Secondary Topics (one per line)",
+        height=110,
+        placeholder="crawl budget optimization\nCore Web Vitals for SaaS\nsite architecture best practices\nschema markup implementation",
+        help="Supporting topics the content should also cover. The multi-topic score checks all of these — not just the primary keyword."
+    )
+    content_type = st.selectbox("Content Type",
+        ["blog","landing","product","news","faq"], index=0,
+        help="Helps calibrate type-specific signals in the scoring model.")
+
+# Row 2 — Client info + audience
+r2col1, r2col2, r2col3 = st.columns(3)
+with r2col1:
+    client_name = st.text_input("Client Name (for report)", placeholder="e.g. Acme Corp")
+with r2col2:
+    preparer    = st.text_input("Prepared by", placeholder="e.g. Prashant Subedi")
+with r2col3:
+    target_audience = st.text_input("Target Audience (optional)",
+        placeholder="e.g. B2B SaaS marketers",
+        help="Helps contextualize the executive summary in the report.")
+
+st.markdown('</div>', unsafe_allow_html=True)
+
+# Parse inputs
+pkg_limits = {"Starter — up to 2 URLs":2, "Standard — up to 5 URLs":5, "Pro — up to 10 URLs":10}
+eff_limit  = pkg_limits[package]
+secondary_topics = [t.strip() for t in secondary_raw.splitlines() if t.strip()][:6]
+url_list = [u.strip() for u in urls_raw.splitlines() if u.strip().startswith("http")][:eff_limit]
+
+# Show parsed topic tags
+if primary_topic or secondary_topics:
+    tags = ""
+    if primary_topic:
+        tags += f'<span class="topic-tag">★ {primary_topic}</span>'
+    for t in secondary_topics:
+        tags += f'<span class="topic-tag">{t}</span>'
+    st.markdown(f'<div style="margin:.6rem 0 .2rem">{tags}</div>', unsafe_allow_html=True)
+    st.caption(f"{1 + len(secondary_topics)} topic(s) defined · {len(url_list)} URL(s) queued · limit {eff_limit}")
+
+st.markdown('<div style="height:.4rem"></div>', unsafe_allow_html=True)
+rc, _ = st.columns([1,3])
+with rc:
+    run_btn = st.button("→ Run Citation Audit", type="primary", use_container_width=True)
+
+st.markdown('<hr class="divider">', unsafe_allow_html=True)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  RUN AUDIT
+# ═══════════════════════════════════════════════════════════════════════════════
+if run_btn:
+    if not url_list:
+        st.warning("Paste at least one valid URL (must start with http:// or https://)")
+    elif not primary_topic.strip():
+        st.warning("Enter a Primary Topic — this is the core intent anchor for multi-topic scoring.")
+    else:
+        config = AuditConfig(
+            urls=url_list, primary_topic=primary_topic,
+            secondary_topics=secondary_topics, content_type=content_type,
+            target_audience=target_audience, client_name=client_name,
+            preparer=preparer, package=package,
+        )
+        st.session_state.last_config   = config
+        st.session_state.results       = []
+        st.session_state.audit_complete = False
+
+        prog   = st.progress(0, text="Starting audit…")
+        status = st.empty()
+
+        def on_progress(i, total, url):
+            prog.progress((i)/total, text=f"Fetching {i+1}/{total}: {url[:55]}…")
+            status.markdown(
+                f'<div style="font-family:DM Mono,monospace;font-size:.78rem;color:#555c6e">'
+                f'Analyzing {url[:70]}…</div>', unsafe_allow_html=True)
+
+        try:
+            results = run_audit(config, progress_cb=on_progress)
+            st.session_state.results        = results
+            st.session_state.audit_complete = True
+            # Pre-populate notes
+            avg = int(sum(r.cqs for r in results)/len(results))
+            n_s = sum(1 for r in results if r.cqs>=70)
+            n_w = sum(1 for r in results if r.cqs<45)
+            st.session_state.notes_md = (
+                f"# Audit Report: {client_name or 'Client'}\n\n"
+                f"**Target Topic:** {primary_topic}\n"
+                f"**Secondary Topics:** {', '.join(secondary_topics) or 'None'}\n"
+                f"**Audit Date:** {datetime.datetime.now().strftime('%B %d, %Y')}\n\n"
+                f"## Executive Summary\n\n"
+                f"This audit covers {len(results)} page(s) for AI-citation readiness across 16 GEO-16 metrics.\n\n"
+                f"## Key Findings\n\n"
+                f"- Average CQS: **{avg}/100**\n"
+                f"- Strong pages (≥70): **{n_s}** of {len(results)}\n"
+                f"- Pages needing attention: **{n_w}** of {len(results)}\n\n"
+                f"## Priority Actions\n\n1. \n2. \n3. \n\n"
+                f"## Additional Notes\n\n"
+            )
+        except Exception as e:
+            st.error(f"Audit failed: {e}")
+        finally:
+            prog.empty(); status.empty()
+
+        if st.session_state.audit_complete:
+            st.success(f"✅ Audit complete — {len(url_list)} page(s) analyzed across 16 metrics.")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  RESULTS
+# ═══════════════════════════════════════════════════════════════════════════════
+if st.session_state.audit_complete and st.session_state.results:
+    results = st.session_state.results
+    config  = st.session_state.last_config
+    sorted_r = sorted(results, key=lambda x: x.cqs)
+    all_topics = [config.primary_topic] + config.secondary_topics
+    avg_cqs  = int(sum(r.cqs for r in results)/len(results))
+    n_strong = sum(1 for r in results if r.cqs>=70)
+    n_weak   = sum(1 for r in results if r.cqs<45)
+    avg_wc   = int(sum(r.word_count for r in results)/len(results))
+
+    # ── Summary strip ────────────────────────────────────────────────────────
+    st.markdown('<div class="sec-label">Audit Summary</div>', unsafe_allow_html=True)
+    m1,m2,m3,m4,m5 = st.columns(5)
+    m1.metric("Avg CQS", f"{avg_cqs}/100")
+    m2.metric("Strong Pages ≥70", f"{n_strong}/{len(results)}")
+    m3.metric("Need Attention", f"{n_weak}/{len(results)}")
+    m4.metric("Avg Word Count", f"{avg_wc:,}")
+    m5.metric("Topics Scored", f"{1+len(config.secondary_topics)}")
+
+    # ── CQS bar chart ─────────────────────────────────────────────────────────
+    st.markdown('<div class="sec-label" style="margin-top:1.5rem">CQS Overview</div>', unsafe_allow_html=True)
+    fig_bar = make_bar_chart(results)
+    st.pyplot(fig_bar, use_container_width=True)
+    plt.close(fig_bar)
+
+    # ── Topic coverage matrix ─────────────────────────────────────────────────
+    if len(all_topics) > 1:
+        st.markdown('<div class="sec-label" style="margin-top:1.5rem">Topic Coverage Matrix</div>', unsafe_allow_html=True)
+        st.caption("How many times each topic appears on each page. 🟢 ≥5 · 🟡 2–4 · 🔴 <2")
+        import pandas as pd
+        matrix_rows = []
+        for r in sorted_r:
+            row = {"Page": r.title[:35]}
+            for t in all_topics:
+                hits = r.topic_hits.get(t, 0)
+                row[t[:18]] = f"{'🟢' if hits>=5 else ('🟡' if hits>=2 else '🔴')} {hits}"
+            matrix_rows.append(row)
+        st.dataframe(pd.DataFrame(matrix_rows), use_container_width=True)
+
+        fig_tc = make_topic_coverage_chart(results, all_topics)
+        if fig_tc:
+            st.pyplot(fig_tc, use_container_width=True)
+            plt.close(fig_tc)
+
+    # ── 16-metric heatmap ─────────────────────────────────────────────────────
+    st.markdown('<div class="sec-label" style="margin-top:1.5rem">16-Metric Heatmap</div>', unsafe_allow_html=True)
+    st.caption("All 16 GEO-16 metrics across every audited page. Darker green = stronger.")
+    fig_heat = make_metric_heatmap(results)
+    st.pyplot(fig_heat, use_container_width=True)
+    plt.close(fig_heat)
+
+    # ── Score table ───────────────────────────────────────────────────────────
+    st.markdown('<div class="sec-label" style="margin-top:1.5rem">Score Breakdown Table</div>', unsafe_allow_html=True)
+    import pandas as pd
+    trows = []
+    for r in sorted_r:
+        s = r.scores
+        trows.append({"Page":r.title[:38],"CQS":r.cqs,
+            "CiteDens":s.citation_density,"Links":s.link_ratio,"Diversity":s.source_diversity,
+            "Authority":s.authority,"Topical":s.topical_relevance,"Unsupported":s.unsupported_claims,
+            "Placement":s.placement,"GEO":s.geo_readiness,"Structure":s.structure,
+            "Freshness":s.freshness,"Schema":s.schema_signals,"BLUF":s.bluf_score,
+            "Earned":s.earned_media,"Depth":s.content_depth,"Readability":s.readability,"Meta":s.meta_freshness})
+    st.dataframe(pd.DataFrame(trows), use_container_width=True)
+
+    st.markdown('<hr class="divider">', unsafe_allow_html=True)
+
+    # ── Per-page cards ────────────────────────────────────────────────────────
+    st.markdown('<div class="sec-label">Page-by-Page Findings</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sec-title">Detailed Analysis — Sorted by Priority</div>', unsafe_allow_html=True)
+    st.caption("Pages needing most work shown first. Each card includes radar chart, metric bars, topic coverage, and recommendations.")
+
+    for r in sorted_r:
+        s = r.scores
+        # Metric bar HTML
+        metric_items = [
+            ("CiteDens", s.citation_density), ("Links", s.link_ratio),
+            ("Diversity", s.source_diversity), ("Authority", s.authority),
+            ("Topical", s.topical_relevance), ("Unsupported", s.unsupported_claims),
+            ("Placement", s.placement), ("GEO", s.geo_readiness),
+            ("Structure", s.structure), ("Freshness", s.freshness),
+            ("Schema", s.schema_signals), ("BLUF", s.bluf_score),
+            ("Earned", s.earned_media), ("Depth", s.content_depth),
+            ("Readability", s.readability), ("Meta", s.meta_freshness),
+        ]
+        bars_html = "".join(f"""
+<div class="metric-row">
+  <div class="metric-name">{name}</div>
+  <div class="metric-bar-wrap"><div class="metric-bar" style="width:{v}%;background:{col_hex(v)}"></div></div>
+  <div class="metric-val" style="color:{col_hex(v)}">{v}</div>
+</div>""" for name, v in metric_items)
+
+        # Topic coverage chips
+        tc_chips = "".join(f"""
+<span style="font-family:'DM Mono',monospace;font-size:.7rem;padding:3px 9px;border-radius:2px;margin:2px;
+border:1px solid {'rgba(34,197,94,.3)' if r.topic_hits.get(t,0)>=5 else ('rgba(245,184,0,.3)' if r.topic_hits.get(t,0)>=2 else 'rgba(239,68,68,.3)')};
+background:{'rgba(34,197,94,.08)' if r.topic_hits.get(t,0)>=5 else ('rgba(245,184,0,.08)' if r.topic_hits.get(t,0)>=2 else 'rgba(239,68,68,.08)')};
+color:{'#22c55e' if r.topic_hits.get(t,0)>=5 else ('#f5b800' if r.topic_hits.get(t,0)>=2 else '#ef4444')}">
+{t[:20]} · {r.topic_hits.get(t,0)}</span>""" for t in all_topics)
+
+        recs_html = "".join(f'<div class="rec-item"><span class="rec-arrow">→</span><span>{rec}</span></div>' for rec in r.recommendations)
+
+        st.markdown(f"""
+<div class="rcard {r.tier}">
+  <div class="rcard-url">{r.url}</div>
+  <div class="rcard-title">{r.tier_emoji} {r.title} <span style="font-family:'DM Mono',monospace;font-size:.8rem;color:{col_hex(r.cqs)};font-weight:700">CQS {r.cqs}/100</span></div>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:1.2rem">
+    <div>
+      <div style="font-family:'DM Mono',monospace;font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#3a4050;margin-bottom:.5rem">16 METRIC SCORES</div>
+      {bars_html}
+    </div>
+    <div>
+      <div style="font-family:'DM Mono',monospace;font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#3a4050;margin-bottom:.5rem">TOPIC COVERAGE</div>
+      <div style="margin-bottom:1rem">{tc_chips}</div>
+      <div style="font-family:'DM Mono',monospace;font-size:.68rem;letter-spacing:.1em;text-transform:uppercase;color:#3a4050;margin-bottom:.5rem">KEY STATS</div>
+      <div style="font-size:.84rem;color:#7a7870;line-height:1.8">
+        Words: <strong style="color:#c8c6c0">{r.word_count:,}</strong> &nbsp;·&nbsp;
+        Links: <strong style="color:#c8c6c0">{r.link_ratio_label}</strong><br>
+        Citations: <strong style="color:#c8c6c0">{r.n_cite_patterns}</strong> patterns &nbsp;·&nbsp;
+        Bold claims: <strong style="color:{'#ef4444' if r.unsupported_count>0 else '#22c55e'}">{r.unsupported_count} unsupported</strong>
+      </div>
+    </div>
+  </div>
+  <div class="rcard-rec">{recs_html}</div>
+</div>""", unsafe_allow_html=True)
+
+        # Radar chart inline
+        with st.expander(f"  Radar Chart — {r.title[:45]}"):
+            fig_r = make_radar_chart(r)
+            st.pyplot(fig_r, use_container_width=False)
+            plt.close(fig_r)
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  NOTES / EDITOR
+    # ═══════════════════════════════════════════════════════════════════════════
+    st.markdown('<hr class="divider">', unsafe_allow_html=True)
+    st.markdown('<div class="sec-label">Client Notes</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sec-title">Executive Summary Editor</div>', unsafe_allow_html=True)
+    st.markdown("""
+<p class="body-p" style="margin-bottom:.6rem">
+  Write your client-facing narrative. Supports full Markdown:
+  <code style="color:#f5b800;background:rgba(245,184,0,.08);padding:2px 6px;border-radius:2px"># Heading</code>
+  <code style="color:#f5b800;background:rgba(245,184,0,.08);padding:2px 6px;border-radius:2px">## Sub</code>
+  <code style="color:#f5b800;background:rgba(245,184,0,.08);padding:2px 6px;border-radius:2px">**bold**</code>
+  <code style="color:#f5b800;background:rgba(245,184,0,.08);padding:2px 6px;border-radius:2px">- list</code>
+  <code style="color:#f5b800;background:rgba(245,184,0,.08);padding:2px 6px;border-radius:2px">&gt; quote</code>
+  <code style="color:#f5b800;background:rgba(245,184,0,.08);padding:2px 6px;border-radius:2px">--- divider</code>
+</p>""", unsafe_allow_html=True)
+
+    notes_md = st.text_area(
+        "Executive Summary (Markdown)",
+        value=st.session_state.notes_md,
+        height=340,
+        label_visibility="collapsed",
+    )
+    st.session_state.notes_md = notes_md
+
+    with st.expander("👁 Preview formatted notes"):
+        st.markdown(notes_md)
+
+    # ═══════════════════════════════════════════════════════════════════════════
+    #  PDF REPORT
+    # ═══════════════════════════════════════════════════════════════════════════
+    st.markdown('<hr class="divider">', unsafe_allow_html=True)
+    st.markdown('<div class="sec-label">Generate Report</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sec-title">Download Client-Ready PDF</div>', unsafe_allow_html=True)
+
+    pc1, pc2 = st.columns([2,1])
+    with pc1:
+        brand_name = st.text_input("Report brand name", value="")
+    with pc2:
+        inc_recs     = st.checkbox("Include recommendations", value=True)
+        inc_table    = st.checkbox("Include score tables & charts", value=True)
+        inc_appendix = st.checkbox("Include metric appendix", value=True)
+
+    gc, _ = st.columns([1,3])
+    with gc:
+        gen_btn = st.button("⬇ Generate & Download PDF", type="primary", use_container_width=True)
+
+    if gen_btn:
+        report_config = AuditConfig(
+            urls=config.urls, primary_topic=config.primary_topic,
+            secondary_topics=config.secondary_topics, content_type=config.content_type,
+            target_audience=config.target_audience, client_name=config.client_name,
+            preparer=config.preparer, brand_name=brand_name, package=config.package,
+            inc_recs=inc_recs, inc_table=inc_table, inc_appendix=inc_appendix,
+        )
+        try:
+            with st.spinner("Building PDF…"):
+                pdf_bytes = build_pdf(results, report_config, notes_md)
+            fname = f"AiGeoPacific_Citation_Audit_{(config.client_name or 'Client').replace(' ','_')}_{datetime.datetime.now().strftime('%Y%m%d')}.pdf"
+            st.download_button("⬇ Download PDF Report", data=pdf_bytes,
+                file_name=fname, mime="application/pdf",
+                type="primary", use_container_width=True)
+            st.success(f" Report ready: `{fname}`")
+        except ImportError:
+            st.error("reportlab not installed. Add `reportlab` to requirements.txt")
+        except Exception as e:
+            st.error(f"PDF generation failed: {e}")
+
+    # ── On-screen appendix ────────────────────────────────────────────────────
+    st.markdown('<hr class="divider">', unsafe_allow_html=True)
+    st.markdown('<div class="sec-label">Appendix</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sec-title">Metric Definitions — GEO-16 Framework</div>', unsafe_allow_html=True)
+    st.markdown('<p class="body-p">Every metric scored in this audit — what it measures, why it matters, how to interpret the result.</p>', unsafe_allow_html=True)
+
+    a1, a2 = st.columns(2)
+    for i, m in enumerate(METRIC_META):
+        col = a1 if i%2==0 else a2
+        with col:
+            with st.expander(f"  {m['name']}  ·  {m['weight']}"):
+                st.markdown(f"""
+** Measures:** {m['measures']}
+
+** Why it matters:** {m['why']}
+
+** Score guide:** `{m['ranges']}`
+""")
+
+elif not st.session_state.audit_complete:
+    # Empty state
+    st.markdown("""
+<div style="border:1px dashed #1e2430;border-radius:4px;padding:3rem 2rem;text-align:center;color:#3a3e4a;margin:.5rem 0">
+  <div style="font-size:2.2rem;margin-bottom:.7rem">🔗</div>
+  <div style="font-family:'DM Mono',monospace;font-size:.82rem;letter-spacing:.1em;text-transform:uppercase;line-height:1.8">
+    Configure your audit above — define topics, paste URLs, then click Run.<br>
+    <span style="font-size:.72rem;color:#2a2e3a">Multi-topic scoring · 16 GEO-16 metrics · PDF report with radar charts + appendix</span>
+  </div>
+</div>
+""", unsafe_allow_html=True)
+
+st.markdown('<hr class="divider">', unsafe_allow_html=True)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  POST-TOOL CONTENT
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# What it measures
+st.markdown('<div class="sec-label">How It Works</div>', unsafe_allow_html=True)
+st.markdown('<div class="sec-title">From URL to citation intelligence in 4 steps</div>', unsafe_allow_html=True)
+st.markdown("""
+<div class="steps">
+  <div class="step"><div class="step-num">01 — FETCH</div><div class="step-title">Page Retrieval</div>
+    <div class="step-desc">Each URL is fetched and parsed. Body text, links, and raw HTML are extracted separately for different scoring layers.</div></div>
+  <div class="step"><div class="step-num">02 — SCORE</div><div class="step-title">16-Metric Analysis</div>
+    <div class="step-desc">All 16 GEO-16 metrics are computed in parallel — from citation density to BLUF score to schema detection.</div></div>
+  <div class="step"><div class="step-num">03 — COMPARE</div><div class="step-title">Multi-Topic Coverage</div>
+    <div class="step-desc">Each page is scored against your primary intent AND all secondary topics. Topic coverage matrix shows exactly which topics are thin.</div></div>
+  <div class="step"><div class="step-num">04 — REPORT</div><div class="step-title">PDF Generation</div>
+    <div class="step-desc">Radar charts, heatmaps, topic matrix, per-page recommendations, and metric appendix assembled into a branded client PDF.</div></div>
+</div>
+""", unsafe_allow_html=True)
+
+# Why multi-topic
+st.markdown('<hr class="divider">', unsafe_allow_html=True)
+st.markdown('<div class="sec-label">The Multi-Topic Difference</div>', unsafe_allow_html=True)
+st.markdown('<div class="sec-title">Why one keyword was never enough</div>', unsafe_allow_html=True)
+
+mt_col1, mt_col2 = st.columns([3,2])
+with mt_col1:
+    st.markdown("""
+<p class="body-p">
+  The original problem with single-keyword SEO tools is that they measure
+  <em>keyword frequency</em>, not <em>topic completeness</em>. A page about
+  "technical SEO for SaaS" that never mentions Core Web Vitals, crawl budgets,
+  or site architecture is not comprehensive — even if the primary phrase appears 20 times.
+</p>
+<p class="body-p">
+  Generative AI systems like Perplexity and Google AI Overviews use a process called
+  <strong style="color:#e8e6e0">query fan-out</strong> — they generate multiple related
+  sub-queries to assemble a complete answer. A page that only covers the primary keyword
+  will be excluded from sub-queries it doesn't answer. The result: lower citation frequency
+  across the full query space.
+</p>
+<p class="body-p">
+  This tool solves that by letting you define the <em>full semantic scope</em> of the content.
+  The <strong style="color:#e8e6e0">Content Depth metric</strong> and the
+  <strong style="color:#e8e6e0">Topic Coverage Matrix</strong> show exactly which secondary
+  topics are thin or missing — giving you a precise action list, not a generic rewrite suggestion.
+</p>
+""", unsafe_allow_html=True)
+with mt_col2:
+    st.markdown("""
+<div class="callout">
+  <p><strong style="color:#f5b800">Query Fan-Out</strong><br>
+  When Google AI Overviews assembles an answer, it generates 4–8 sub-queries from the original search.
+  A page only optimized for the primary keyword misses every sub-query it doesn't answer —
+  reducing its citation surface by up to 70%.</p>
+</div>
+<div class="callout" style="margin-top:.7rem">
+  <p><strong style="color:#f5b800">78% Citation Rate</strong><br>
+  Per the GEO-16 framework, pages scoring G≥0.70 and hitting ≥12 of 16 pillars achieve
+  a 78% cross-engine citation rate across Google AIO, Perplexity, and Brave AI.</p>
+</div>
+""", unsafe_allow_html=True)
+
+# What it solves
+st.markdown('<hr class="divider">', unsafe_allow_html=True)
+st.markdown('<div class="sec-label">What This Solves</div>', unsafe_allow_html=True)
+st.markdown('<div class="sec-title">Three problems most SEO tools ignore</div>', unsafe_allow_html=True)
+st.markdown("""
+<div class="feat-grid">
+  <div class="feat-card">
+    <span class="feat-icon">🔍</span>
+    <div class="feat-name">The "Great Decoupling"</div>
+    <div class="feat-desc">A brand can rank #1 in traditional search but be entirely absent from AI summaries.
+    This tool measures AI-citation readiness separately from traditional SEO signals —
+    so you know exactly what's missing for generative visibility.</div>
+  </div>
+  <div class="feat-card">
+    <span class="feat-icon">🎯</span>
+    <div class="feat-name">One Keyword Isn't Enough</div>
+    <div class="feat-desc">AI systems parse topic clusters, not single keywords.
+    Multi-topic scoring shows whether your content covers the full semantic neighborhood —
+    introduction, subtopics, related entities, and supporting evidence — not just the headline phrase.</div>
+  </div>
+  <div class="feat-card">
+    <span class="feat-icon">📋</span>
+    <div class="feat-name">Vague "Improve Your Content" Advice</div>
+    <div class="feat-desc">Most tools tell you what's wrong. This tool tells you <em>exactly</em> what to fix:
+    which sentences need citations, which topics need coverage, which sections need FAQ blocks,
+    and which external sources to upgrade — metric by metric.</div>
+  </div>
+  <div class="feat-card">
+    <span class="feat-icon">🤖</span>
+    <div class="feat-name">Zero-Click Attribution</div>
+    <div class="feat-desc">Over 60% of Google searches now result in zero clicks. Success in the AI era
+    is measured by brand mention frequency and semantic influence — not referral traffic.
+    The GEO score is a direct measure of that influence.</div>
+  </div>
+  <div class="feat-card">
+    <span class="feat-icon">🏛️</span>
+    <div class="feat-name">Missing Earned Media</div>
+    <div class="feat-desc">ChatGPT and Claude return >80% earned media in many sectors.
+    If you only optimize owned content, you miss the most important citation lever.
+    The Earned Media metric flags exactly this gap.</div>
+  </div>
+  <div class="feat-card">
+    <span class="feat-icon">📐</span>
+    <div class="feat-name">No Schema = No Machine Readability</div>
+    <div class="feat-desc">AI retrieval systems parse structured data before body text.
+    Missing FAQ schema, JSON-LD, and Open Graph tags make your content significantly
+    harder to extract and cite — even if the text quality is excellent.</div>
+  </div>
+</div>
+""", unsafe_allow_html=True)
+
+# Benefits
+st.markdown('<hr class="divider">', unsafe_allow_html=True)
+st.markdown('<div class="sec-label">After Using This Tool</div>', unsafe_allow_html=True)
+st.markdown('<div class="sec-title">What changes — concretely</div>', unsafe_allow_html=True)
+
+bc1, bc2 = st.columns(2)
+with bc1:
+    for item in [
+        ("Higher citation frequency across AI engines",
+         "Pages that hit CQS ≥70 achieve a 78% cross-engine citation rate per the GEO-16 study. The tool gives you a direct path from your current score to that threshold."),
+        (" Precision improvements, not generic rewrites",
+         "The multi-topic coverage matrix and 16-metric breakdown tell you exactly which sentences, sections, and elements need work — not 'add more content'."),
+        (" Client-ready deliverables",
+         "The branded PDF with radar charts, heatmaps, topic matrix, and metric appendix is ready to send directly to clients. No additional formatting required."),
+    ]:
+        st.markdown(f"""
+<div style="border:1px solid #1e2430;border-radius:3px;background:#0d1017;padding:1.2rem 1.4rem;margin-bottom:.7rem">
+  <div style="font-family:'Syne',sans-serif;font-weight:700;font-size:.95rem;color:#e8e6e0;margin-bottom:.4rem">{item[0]}</div>
+  <div style="font-size:.86rem;color:#7a7870;line-height:1.6">{item[1]}</div>
+</div>""", unsafe_allow_html=True)
+with bc2:
+    for item in [
+        (" Multi-topic visibility, not single-keyword ranking",
+         "By defining a full topic scope, you optimize for query fan-out — the 4–8 sub-queries AI systems use to assemble answers. Broader topic coverage = broader citation surface."),
+        (" Authority signals that matter to AI",
+         "The tool identifies whether you're citing .gov/.edu sources, whether earned media platforms reference you, and whether your external links pass authority — all GEO-critical signals."),
+        (" Faster audit-to-action cycle",
+         "The separation of engine logic and UI means the tool runs fast and the output is immediately actionable. Topic hits, unsupported claims, and schema gaps are flagged page-by-page."),
+    ]:
+        st.markdown(f"""
+<div style="border:1px solid #1e2430;border-radius:3px;background:#0d1017;padding:1.2rem 1.4rem;margin-bottom:.7rem">
+  <div style="font-family:'Syne',sans-serif;font-weight:700;font-size:.95rem;color:#e8e6e0;margin-bottom:.4rem">{item[0]}</div>
+  <div style="font-size:.86rem;color:#7a7870;line-height:1.6">{item[1]}</div>
+</div>""", unsafe_allow_html=True)
+
+# Internal links
+st.markdown('<hr class="divider">', unsafe_allow_html=True)
+st.markdown('<div class="sec-label">Explore More Tools</div>', unsafe_allow_html=True)
+st.markdown("""
+<div class="ilink-row">
+  <a class="ilink-card" href="/_Semantic_Density" target="_self">
+    <span class="ilink-icon"></span>
+    <div class="ilink-name">Semantic Density Analyzer</div>
+    <div class="ilink-desc">Measure sentence-level topical cohesion using BERT embeddings. URL fetch, paste, or file upload. Get a sentence heatmap showing exactly which sentences drift off-topic.</div>
+    <div class="ilink-arrow">→ Analyze content density</div>
+  </a>
+  <a class="ilink-card" href="/" target="_self">
+    <span class="ilink-icon"></span>
+    <div class="ilink-name">Semantic SEO Analyzer</div>
+    <div class="ilink-desc">Compare your article against a target keyword or competitor text. Sentence-level scoring, Gemini AI rewrites, before/after comparison table, and downloadable reports.</div>
+    <div class="ilink-arrow">→ Open core analyzer</div>
+  </a>
+  <a class="ilink-card" href="/_Home" target="_self">
+    <span class="ilink-icon"></span>
+    <div class="ilink-name">AiGeoPacific Home</div>
+    <div class="ilink-desc">Full overview of all tools, service packages ($25–$95), and how to use this platform to deliver client SEO audits as a Fiverr or freelance service.</div>
+    <div class="ilink-arrow">→ See all tools</div>
+  </a>
+</div>
+""", unsafe_allow_html=True)
+
+# Footer
+st.markdown('<hr class="divider">', unsafe_allow_html=True)
+st.markdown("""
+<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;padding:.5rem 0 1rem">
+  <span style="font-family:'Syne',sans-serif;font-weight:800;color:#f5b800;font-size:.95rem">AiGeoPacific</span>
+  <span style="font-family:'DM Mono',monospace;font-size:.65rem;color:#2a2e3a;letter-spacing:.06em">AI Citation & GEO-16 Audit · aigeopacific.streamlit.app</span>
+</div>
+""", unsafe_allow_html=True)
